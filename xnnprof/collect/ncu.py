@@ -75,7 +75,9 @@ def profile_cmd(ncu: str, report: str) -> list[str]:
     return [ncu, "--nvtx", "--nvtx-include", NVTX_FILTER,
             "--metrics", ",".join(METRICS),
             "--cache-control", CACHE_CONTROL, "--clock-control", CLOCK_CONTROL,
-            "--target-processes", "all", "-f", "-o", report]
+            # "all" injects into every descendant; perf (a shell wrapper) then exits 255
+            # before opening its control FIFO. Only the measuring process launches kernels.
+            "--target-processes", "application-only", "-f", "-o", report]
 
 
 def _module():

@@ -8,7 +8,9 @@ perf start-up latency is not included.
 
 from __future__ import annotations
 
+import errno
 import os
+import select
 import shutil
 import signal
 import subprocess
@@ -138,14 +140,21 @@ class PerfCollector(Collector):
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, text=True)
         cfd = afd = -1
+        counting = False
         try:
-            cfd = os.open(ctl, os.O_WRONLY)
-            afd = os.open(ack, os.O_RDONLY)
-            self._send(cfd, afd, "enable")
+            cfd = self._open_ctl(ctl, proc)
+            if cfd >= 0:
+                afd = os.open(ack, os.O_RDONLY | os.O_NONBLOCK)
+                try:
+                    self._send(cfd, afd, "enable", proc)
+                    counting = True
+                except RuntimeError:
+                    pass      # perf's stderr below explains why; the forwards still run
             t0 = time.perf_counter()
             yield
             self._wall_us = (time.perf_counter() - t0) * 1e6
-            self._send(cfd, afd, "disable")
+            if counting:
+                self._send(cfd, afd, "disable", proc)
         finally:
             for fd in (cfd, afd):
                 if fd >= 0:
@@ -166,9 +175,42 @@ class PerfCollector(Collector):
         self._reps = reps
 
     @staticmethod
-    def _send(cfd: int, afd: int, cmd: str) -> None:
+    def _open_ctl(path: str, proc: subprocess.Popen, timeout_s: float = 10.0) -> int:
+        """Open the control FIFO without blocking forever.
+
+        A blocking open waits for perf to open the other end; if perf has already exited
+        that never happens and the measurement hangs. Returns -1 when perf is gone.
+        """
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            try:
+                return os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError as e:
+                if e.errno != errno.ENXIO:
+                    raise
+            if proc.poll() is not None:
+                return -1
+            time.sleep(0.01)
+        return -1
+
+    @staticmethod
+    def _send(cfd: int, afd: int, cmd: str, proc: subprocess.Popen,
+              timeout_s: float = 10.0) -> None:
         os.write(cfd, (cmd + "\n").encode())
-        got = os.read(afd, 16)
+        # The ack FIFO is non-blocking and reads b"" until perf has opened its end.
+        deadline = time.monotonic() + timeout_s
+        got = b""
+        while not got:
+            left = deadline - time.monotonic()
+            if left <= 0 or proc.poll() is not None:
+                raise RuntimeError(f"no perf --control reply to {cmd!r}")
+            select.select([afd], [], [], left)
+            try:
+                got = os.read(afd, 16)
+            except BlockingIOError:
+                got = b""
+            if not got:
+                time.sleep(0.01)
         if not got.startswith(b"ack"):
             raise RuntimeError(f"unexpected perf --control reply: {got!r}")
 
