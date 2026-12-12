@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""xnn_integrate: run the profiler inside the xNN framework's CPU SNN flow.
+
+  tools/xnn_integrate --framework ../fw/snn-compiler-r1-main --images 20 --out out-fw
+
+One compile through the framework's own stages (snntorch.emit -> snn.materialize ->
+snn.bufferize -> snn.cpu.link), with the IR census observer on each IR stage. Then,
+for every image, one framework run: numpy.arguments -> snn.cpu.run (native .so, with
+the run-summary observer), ssu.snntorch.profile (hooks, same argument snapshot) and
+ssu.crosscheck (native readout vs hooked spikes, IR MACs vs hooked MACs).
+
+Every stage leaves the framework's execution.json / artifacts.json, so the result
+can be replayed or graded by the framework's independent evaluator.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO)
+sys.path.insert(0, os.path.join(REPO, "tools"))
+
+
+def mnist_test(root: str, n: int):
+    import torch
+    from torchvision import datasets, transforms
+    ds = datasets.MNIST(root, train=False, download=False, transform=transforms.Compose(
+        [transforms.ToTensor(), transforms.Normalize((0.1307,), (0.3081,))]))
+    xs = torch.stack([ds[i][0] for i in range(n)])
+    ys = [int(ds[i][1]) for i in range(n)]
+    return xs, ys
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--framework", default=os.environ.get(
+        "XNN_ROOT", os.path.join(os.path.dirname(REPO), "fw", "snn-compiler-r1-main")))
+    ap.add_argument("--model", default="fcsnn")
+    ap.add_argument("--weights", default=os.path.join(REPO, "weights"))
+    ap.add_argument("--steps", type=int, default=10)
+    ap.add_argument("--images", type=int, default=20)
+    ap.add_argument("--data", default=os.path.join(REPO, "data"))
+    ap.add_argument("--out", default="out-fw")
+    args = ap.parse_args()
+
+    from xnnprof.integrate import xnn_framework as fw
+    fw.use_framework(args.framework)
+
+    import numpy as np
+    import torch
+    from xnn.execution import Executor, Value
+    from xnn.frontends import provider as frontend_provider
+    from xnn.targets.cpu import providers as cpu_providers
+    from xnnprof.models import build
+    from xnnprof.weights import load_or_train
+
+    torch.set_num_threads(1)
+    model, fkw = build(args.model, num_steps=args.steps)
+    origin, digest = load_or_train(model, args.model, args.weights, "cpu", None)
+    if origin != "loaded":
+        print(f"no trained weights for {args.model} in {args.weights}", file=sys.stderr)
+        return 1
+    model.eval()
+
+    out = os.path.abspath(args.out)
+    if os.path.exists(out):
+        print(f"{out} exists; the framework requires fresh work directories", file=sys.stderr)
+        return 1
+    providers = [frontend_provider("snntorch"), *cpu_providers(), *fw.providers()]
+    source = Value("snntorch.source", data=model)
+
+    comp = Executor(os.path.join(out, "compile"), providers, observers=fw.OBSERVERS).run(
+        fw.compile_plan(args.steps), {"model": source}).require_success()
+    stages = {s["id"]: s for s in comp.record["stages"]}
+    census = {sid: next(o["details"] for o in stages[sid]["observations"]
+                        if o["point"] == "ssu.ir.census")
+              for sid in ("materialize", "bufferize")}
+    bundles = [stages["link"]["bundle"], stages["bufferize"]["bundle"]]
+
+    xs, ys = mnist_test(args.data, args.images)
+    rows = []
+    for i in range(args.images):
+        x = np.ascontiguousarray(xs[i].reshape(1, -1).numpy(), dtype=np.float64)
+        run = Executor(os.path.join(out, f"run-{i:03d}"), providers, observers=fw.OBSERVERS).run(
+            fw.run_plan(args.steps, args.model, fkw),
+            {"x": Value("numpy.arguments.session", data=x), "model": source},
+            bundles=bundles).require_success()
+        report = json.loads(open(run.outputs["report"].path).read())
+        summary = next(o["details"] for s in run.record["stages"] if s["id"] == "run"
+                       for o in s["observations"] if o["point"] == "ssu.run.summary")
+        rows.append({"image": i, "label": ys[i], "native_predicted": summary["predicted"],
+                     "hook_predicted": report["hook_predicted"],
+                     "rate_equal": report["rate_equal"],
+                     "rate_max_abs_diff": report["rate_max_abs_diff"],
+                     "macs_equal": report["macs_equal"], "passed": report["passed"],
+                     "per_layer_spikes": report["per_layer_spikes"],
+                     "execution": str(run.path)})
+
+    result = {
+        "model": args.model, "timesteps": args.steps, "weights_sha256": digest,
+        "framework": os.path.abspath(args.framework),
+        "compile_execution": str(comp.path),
+        "ir": {sid: {k: v for k, v in c.items() if k != "op_types"} | {"ops": c["ops"]}
+               for sid, c in census.items()},
+        "images": len(rows),
+        "rate_equal": sum(r["rate_equal"] for r in rows),
+        "macs_equal": sum(r["macs_equal"] for r in rows),
+        "native_correct": sum(r["native_predicted"] == r["label"] for r in rows),
+        "hook_correct": sum(r["hook_predicted"] == r["label"] for r in rows),
+        "rows": rows,
+    }
+    with open(os.path.join(out, "summary.json"), "w", encoding="utf-8") as f:
+        json.dump(result, f, indent=2)
+
+    buf = census["bufferize"]
+    print(f"compile: {comp.path}")
+    print(f"  bufferized IR: {buf['ops']} ops, static MACs {buf['static_macs']:,}, "
+          f"loop-invariant MACs {buf['loop_invariant_macs']:,}")
+    for c in buf["contractions"]:
+        print(f"    {c['op']} {c['operands']} trip={c['trip']} "
+              f"invariant={c['loop_invariant']} macs/call={c['macs_per_call']:,}")
+    print(f"runs: {len(rows)} images")
+    print(f"  native readout == hooked spikes / T : {result['rate_equal']}/{len(rows)}")
+    print(f"  IR static MACs == hooked MACs       : {result['macs_equal']}/{len(rows)}")
+    print(f"  correct (native / hooks)            : {result['native_correct']} / "
+          f"{result['hook_correct']}")
+    print(f"-> {os.path.join(out, 'summary.json')}")
+    return 0 if all(r["passed"] for r in rows) else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
