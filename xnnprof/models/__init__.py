@@ -32,8 +32,9 @@ def fcsnn(num_steps: int = 10, **_):
             acc = 0
             for _ in range(num_steps):
                 s1, m1 = self.lif1(self.fc1(x), m1)
-                s2, m2 = self.lif2(self.fc2(s1), m2)
-                acc = acc + s2
+                # snnTorch emits float32 spikes; keep float64 runs float64.
+                s2, m2 = self.lif2(self.fc2(s1.to(x.dtype)), m2)
+                acc = acc + s2.to(x.dtype)
             return acc
 
     return FcSnn(), {"num_steps": num_steps}
@@ -78,10 +79,38 @@ def repeated_dnn_snn(num_steps: int = 10, **_):
     return Mixed(), {}
 
 
+def fcsnn_hoisted(num_steps: int = 10, **_):
+    """fcsnn with fc1 applied once before the time loop.
+
+    Direct coding feeds the same image at every step, so fc1(x) is identical across
+    steps. Same parameters as fcsnn, so fcsnn weights load unchanged. Used to check a
+    time-saving prediction against measurement, not as a separate model under test.
+    """
+    model, kw = fcsnn(num_steps=num_steps)
+
+    def forward(x, num_steps: int = num_steps):
+        x = x.flatten(1)
+        m1, m2 = model.lif1.init_leaky(), model.lif2.init_leaky()
+        cur1 = model.fc1(x)
+        acc = 0
+        for _ in range(num_steps):
+            s1, m1 = model.lif1(cur1, m1)
+            s2, m2 = model.lif2(model.fc2(s1.to(x.dtype)), m2)
+            acc = acc + s2.to(x.dtype)
+        return acc
+
+    model.forward = forward
+    return model, kw
+
+
 REGISTRY = {"mnist_mlp": mnist_mlp, "fcsnn": fcsnn, "repeated_dnn_snn": repeated_dnn_snn}
+# Variants are not part of "all"; they reuse the weights of the model they vary.
+VARIANTS = {"fcsnn_hoisted": fcsnn_hoisted}
+VARIANT_WEIGHTS = {"fcsnn_hoisted": "fcsnn"}
 
 
 def build(name: str, **kw):
-    if name not in REGISTRY:
-        raise KeyError(f"unknown model '{name}'. known={sorted(REGISTRY)}")
-    return REGISTRY[name](**kw)
+    table = {**REGISTRY, **VARIANTS}
+    if name not in table:
+        raise KeyError(f"unknown model '{name}'. known={sorted(table)}")
+    return table[name](**kw)

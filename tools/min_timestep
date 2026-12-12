@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""min_timestep: predict accuracy at every T' < T from one hooked run at T, then measure it.
+
+  tools/min_timestep --model fcsnn --steps 10 --images 10000
+
+The prediction reads only the readout layer's spikes, captured by the hooks at T.
+With direct coding and zero initial state, the first T' steps of a T-step run are
+the same computation as a T'-step run, so the cumulative spike count at T' should
+give the T'-step decision exactly. The measurement runs the model again at every T'
+with no hooks attached. Both sides break ties the same way (lowest class index),
+so any disagreement would mean the prefix argument does not hold for the model.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--model", default="fcsnn")
+    ap.add_argument("--weights", default=os.path.join(REPO, "weights"))
+    ap.add_argument("--steps", type=int, default=10)
+    ap.add_argument("--images", type=int, default=10000)
+    ap.add_argument("--batch", type=int, default=1000)
+    ap.add_argument("--data", default=os.path.join(REPO, "data"))
+    ap.add_argument("--out", default="out-mint")
+    args = ap.parse_args()
+
+    import numpy as np
+    import torch
+    from torchvision import datasets, transforms
+    from xnnprof.collect.torch_hooks import TorchHookCollector
+    from xnnprof.models import build
+    from xnnprof.weights import load_or_train
+
+    torch.set_num_threads(1)
+    model, fkw = build(args.model, num_steps=args.steps)
+    origin, digest = load_or_train(model, args.model, args.weights, "cpu", None)
+    if origin != "loaded":
+        print(f"no trained weights for {args.model}", file=sys.stderr)
+        return 1
+    model.eval()
+    ds = datasets.MNIST(args.data, train=False, transform=transforms.Compose(
+        [transforms.ToTensor(), transforms.Normalize((0.1307,), (0.3081,))]))
+    ds = torch.utils.data.Subset(ds, range(min(args.images, len(ds))))
+    loader = torch.utils.data.DataLoader(ds, batch_size=args.batch, shuffle=False)
+
+    T = args.steps
+    readout, labels = [], []
+    for xb, yb in loader:
+        hooks = TorchHookCollector(emit_labels=False, membrane=False)
+        hooks.attach(model)
+        with torch.no_grad():
+            model(xb, num_steps=T)
+        hooks.detach()
+        spikes = hooks.spike_arrays()
+        last = [k for k, a in spikes.items() if a.shape[-1] == 10][-1]
+        readout.append(spikes[last])
+        labels.append(yb.numpy())
+    s = np.concatenate(readout, axis=1).astype(np.int64)        # [T, N, classes]
+    y = np.concatenate(labels)
+    cum = np.cumsum(s, axis=0)
+    predicted = cum.argmax(axis=2)                                # [T, N]
+
+    measured = np.zeros_like(predicted)
+    for t in range(1, T + 1):
+        out = []
+        for xb, _ in loader:
+            with torch.no_grad():
+                out.append(model(xb, num_steps=t).numpy())
+        measured[t - 1] = np.concatenate(out).argmax(axis=1)
+
+    # Step from which the decision no longer changes; margin = top1 - top2 at T.
+    final = predicted[-1]
+    stable = np.full(len(y), T, dtype=np.int64)
+    for t in range(T, 0, -1):
+        same = (predicted[t - 1:] == final).all(axis=0)
+        stable[same] = t
+    top2 = np.sort(cum[-1], axis=1)[:, -2:]
+    margin = top2[:, 1] - top2[:, 0]
+    zero = (cum.sum(axis=2) == 0)                                # no readout spike yet
+
+    rows = []
+    for t in range(1, T + 1):
+        top = np.sort(cum[t - 1], axis=1)[:, -2:]
+        rows.append({
+            "T": t,
+            "predicted_accuracy": float((predicted[t - 1] == y).mean()),
+            "measured_accuracy": float((measured[t - 1] == y).mean()),
+            "decision_mismatch": int((predicted[t - 1] != measured[t - 1]).sum()),
+            "no_readout_spike": float(zero[t - 1].mean()),
+            "tied_top": float((top[:, 0] == top[:, 1]).mean()),
+            "decided_by_T": float((stable <= t).mean()),
+        })
+    base = rows[-1]["measured_accuracy"]
+    result = {
+        "model": args.model, "steps": T, "images": int(len(y)), "weights_sha256": digest,
+        "rows": rows,
+        "min_T_within_0.5pp": next(r["T"] for r in rows if base - r["measured_accuracy"] <= 0.005),
+        "min_T_within_1pp": next(r["T"] for r in rows if base - r["measured_accuracy"] <= 0.01),
+        "stable_step_histogram": np.bincount(stable, minlength=T + 1)[1:].tolist(),
+        "margin_histogram_at_T": np.bincount(margin, minlength=T + 1).tolist(),
+    }
+    os.makedirs(args.out, exist_ok=True)
+    path = os.path.join(args.out, f"min_timestep_{args.model}.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(result, f, indent=2)
+
+    print(f"{'T':>3} {'predicted':>10} {'measured':>10} {'mismatch':>9} "
+          f"{'no spike':>9} {'tied':>7} {'decided':>8}")
+    for r in rows:
+        print(f"{r['T']:>3} {r['predicted_accuracy']:>10.4f} {r['measured_accuracy']:>10.4f} "
+              f"{r['decision_mismatch']:>9} {r['no_readout_spike']:>9.3f} {r['tied_top']:>7.3f} "
+              f"{r['decided_by_T']:>8.3f}")
+    print(f"min T within 0.5pp of T={T}: {result['min_T_within_0.5pp']}, "
+          f"within 1pp: {result['min_T_within_1pp']}")
+    print(f"-> {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

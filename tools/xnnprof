@@ -36,7 +36,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from xnnprof.emit import trace_json                 # noqa: E402
 from xnnprof.weights import load_or_train           # noqa: E402
-from xnnprof.models import REGISTRY, build          # noqa: E402
+from xnnprof.models import REGISTRY, VARIANTS, VARIANT_WEIGHTS, build  # noqa: E402
 from xnnprof.report import summary                  # noqa: E402
 from xnnprof.run import profile                      # noqa: E402
 
@@ -171,7 +171,7 @@ def main() -> int:
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="repeated_dnn_snn",
-                    choices=sorted(REGISTRY) + ["all"])
+                    choices=sorted(REGISTRY) + sorted(VARIANTS) + ["all"])
     ap.add_argument("--steps", type=int, default=10)
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--train", type=int, default=6000)
@@ -261,7 +261,7 @@ def main() -> int:
                 opt.step()
 
         origin, digest = load_or_train(
-            model, name, args.weights, dev,
+            model, VARIANT_WEIGHTS.get(name, name), args.weights, dev,
             train_once if args.train else None)
         xb, yb = next(iter(mnist(args.batch, args.batch, False, args.data,
                                  args.raw_input, args.download)))
